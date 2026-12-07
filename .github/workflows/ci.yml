@@ -1,0 +1,18 @@
+name: CI
+on:
+  push:
+    branches: [main]
+  pull_request:
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Lint
+        run: |
+          pip install pyflakes
+          python3 -m pyflakes certwarden-pull
+          python3 -m py_compile certwarden-pull
+          shellcheck tests/smoke/run.sh tests/smoke/gen-certs.sh
+      - name: Smoke test
+        run: tests/smoke/run.sh

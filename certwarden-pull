@@ -1,0 +1,623 @@
+#!/usr/bin/env python3
+"""certwarden-pull for Docker: pulls a certificate and its private key from Cert Warden (its HTTPS API, one API
+key each) on a schedule, checks them, and writes them to a mounted folder for another container to use. Built for
+the Remote Keyfile key server's web UI (WEB_CERT: fullchain.pem and privkey.pem, which it reloads on its own), but the
+file names are settings.
+
+  certwarden-pull run        the container's command: pull on SCHEDULE, and at start when a run was missed
+  certwarden-pull pull       pull once now (docker exec), whatever the schedule
+  certwarden-pull status     the settings (API keys shown only as set / not set), the last pull, the next run
+  certwarden-pull health     the image's health check: fails when the last pull failed or the certificate expired
+  certwarden-pull next [N]   the next N scheduled times, to check a SCHEDULE (default 5)
+  certwarden-pull set-key cert|key [remove]   save an API key in CONFIG_DIR (asked, hidden; or one line on stdin),
+                             then pull once both are there. The running container uses it from its next pull
+
+Settings come from the environment (see README.md). Nothing is written but the files named there and the state
+file, all in DATA_DIR; API keys are never logged or written.
+"""
+import datetime
+import fcntl
+import getpass
+import hashlib
+import http.client
+import json
+import os
+import random
+import re
+import signal
+import socket
+import ssl
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+
+VERSION = "2026.12.07"
+NAME = "certwarden-pull"
+LOCK = f"/tmp/{NAME}.lock"
+NAME_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+HOST_RE = re.compile(r"^[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?)*$")
+WAKE = threading.Event()   # set by SIGTERM (stop) and SIGUSR1 (pull now, from certwarden-pull pull)
+FLAGS = {"stop": False, "now": False}
+
+
+class Fail(Exception):
+    pass
+
+
+def log(msg):
+    """One line on stdout; a pull run with docker exec also goes to the container's log (PID 1's stdout)."""
+    line = f"{time.strftime('%Y-%m-%d %H:%M:%S')} {msg}\n"
+    sys.stdout.write(line)
+    sys.stdout.flush()
+
+
+# --- settings ----------------------------------------------------------------------------------------------------
+def env(k, default=""):
+    return os.environ.get(k, default).strip()
+
+
+KEYS = {"cert": ("CW_CERT_APIKEY", "cert.apikey", "certificate"), "key": ("CW_KEY_APIKEY", "key.apikey", "private key")}
+
+
+def api_key(c, which):
+    """(the API key, where it came from) for "cert" or "key": CW_*_APIKEY, else the file CW_*_APIKEY_FILE names (read
+    at start, as root: Docker secrets are often root-only), else CONFIG_DIR's file (set-key; read on every pull)."""
+    var, fname, noun = KEYS[which]
+    if env(var):
+        v, src = env(var), var
+    elif env(var + "_FILE"):
+        try:
+            with open(env(var + "_FILE")) as f:
+                c["cache"][which] = f.read().strip()
+        except OSError as e:
+            if which not in c["cache"]:
+                raise Fail(f"{var}_FILE: can't read {e.filename}: {e.strerror}")
+        v, src = c["cache"][which], var + "_FILE"
+    else:
+        path = os.path.join(c["config"], fname)
+        try:
+            with open(path) as f:
+                v, src = f.read().strip(), path
+        except FileNotFoundError:
+            raise Fail(f"no API key for the {noun} yet: set it with: docker exec -it <container> certwarden-pull set-key "
+                       f"{which} (or {var})")
+        except OSError as e:
+            raise Fail(f"can't read {path}: {e.strerror}")
+    if not v or re.search(r"\s", v):
+        raise Fail(f"the {noun}'s API key ({src}) is empty or has spaces")
+    return v, src
+
+
+def duration(v, k):
+    """0, 90, 90s, 15m, 15min, 1h, 2d -> seconds."""
+    m = re.fullmatch(r"(\d{1,7})(s|m|min|h|d)?", v)
+    if not m:
+        raise Fail(f"{k}: seconds, or for example 90s, 15m, 1h (0 = none), not {v!r}")
+    return int(m[1]) * {"m": 60, "min": 60, "h": 3600, "d": 86400}.get(m[2] or "s", 1)
+
+
+def out_name(v, k):
+    """A file in DATA_DIR (a sub-folder is fine), or blank for none."""
+    if not v:
+        return ""
+    if v.startswith("/") or ".." in v.split("/") or not re.fullmatch(r"[A-Za-z0-9._/-]+", v) or v.endswith("/"):
+        raise Fail(f"{k}: a file name in DATA_DIR, such as fullchain.pem (or blank for none), not {v!r}")
+    return v
+
+
+def settings():
+    c = {"host": env("CW_HOST"), "ip": env("CW_IP"), "path": env("CW_PATH", "/certwarden").rstrip("/"),
+         "ca": env("CW_CA_FILE"), "cert": env("CW_CERT"), "names": env("NAMES").replace(",", " ").lower().split(),
+         "data": env("DATA_DIR", "/data").rstrip("/") or "/", "schedule": env("SCHEDULE", "0 5 * * *"),
+         "on_start": env("RUN_ON_START", "missed").lower()}
+    c["key"] = env("CW_KEY") or c["cert"]
+    if not HOST_RE.fullmatch(c["host"]):
+        raise Fail("CW_HOST: the host name of Cert Warden (the name on its own certificate) is required")
+    try:
+        c["port"] = int(env("CW_PORT", "4055"))
+        assert 1 <= c["port"] <= 65535
+    except (ValueError, AssertionError):
+        raise Fail("CW_PORT: 1 to 65535")
+    if c["path"] and not re.fullmatch(r"(/[A-Za-z0-9._~-]+)+", c["path"]):
+        raise Fail("CW_PATH: for example /certwarden (or blank)")
+    if c["ip"]:
+        try:
+            socket.inet_pton(socket.AF_INET6 if ":" in c["ip"] else socket.AF_INET, c["ip"])
+        except OSError:
+            raise Fail("CW_IP: blank, or the IPv4 or IPv6 address to connect to instead of looking up CW_HOST")
+    if c["ca"] and not os.path.isfile(c["ca"]):
+        raise Fail(f"CW_CA_FILE: no such file: {c['ca']} (mount it into the container)")
+    for k in ("cert", "key"):
+        if not NAME_RE.fullmatch(c[k]):
+            raise Fail(f"CW_{k.upper()}: the {'certificate' if k == 'cert' else 'private key'}'s name in Cert Warden "
+                       "(letters, digits, . _ -)" + (" is required" if k == "cert" else ""))
+    for n in c["names"]:
+        if not HOST_RE.fullmatch(n.removeprefix("*.")):
+            raise Fail(f"NAMES: not a host name: {n}")
+    c["config"], c["cache"] = env("CONFIG_DIR", "/config").rstrip("/") or "/", {}
+    for which, (var, _, _) in KEYS.items():   # files named by *_FILE: read now, while still root
+        if env(var + "_FILE") and not env(var):
+            api_key(c, which)
+    try:
+        c["min_hours"] = int(env("MIN_VALID_HOURS", "24"))
+        c["key_mode"] = int(env("KEY_MODE", "600"), 8)
+        c["uid"], c["gid"] = int(env("RUN_UID", "10001")), int(env("RUN_GID", "10001"))
+    except ValueError:
+        raise Fail("MIN_VALID_HOURS, RUN_UID and RUN_GID are numbers, KEY_MODE octal (600, 640)")
+    if c["key_mode"] & 0o137:
+        raise Fail("KEY_MODE: 600 or 640 (the private key is never readable by everyone)")
+    c["delay"] = duration(env("RANDOM_DELAY", "15m"), "RANDOM_DELAY")
+    c["retry"] = duration(env("RETRY_AFTER", "1h"), "RETRY_AFTER")
+    c["fullchain"] = out_name(env("CERT_FILE", "fullchain.pem"), "CERT_FILE")
+    c["privkey"] = out_name(env("KEY_FILE", "privkey.pem"), "KEY_FILE")
+    c["combined"] = out_name(env("COMBINED_FILE"), "COMBINED_FILE")
+    c["state"] = out_name(env("STATE_FILE", "certwarden-pull.json"), "STATE_FILE") or "certwarden-pull.json"
+    if not (c["combined"] or c["fullchain"] or c["privkey"]):
+        raise Fail("nothing to write: set CERT_FILE and KEY_FILE, or COMBINED_FILE")
+    if c["on_start"] not in ("missed", "always", "never"):
+        raise Fail("RUN_ON_START: missed (default), always or never")
+    c["cron"] = None if c["schedule"].lower() in ("", "disabled", "off") else Cron(c["schedule"])
+    return c
+
+
+# --- schedule ----------------------------------------------------------------------------------------------------
+class Cron:
+    """Five cron fields (minute hour day-of-month month day-of-week; *, lists, ranges, steps; Sunday 0 or 7) or
+    @hourly, @daily, @weekly, @monthly, in the container's time zone (TZ)."""
+    MACROS = {"@hourly": "0 * * * *", "@daily": "0 0 * * *", "@midnight": "0 0 * * *", "@weekly": "0 0 * * 0",
+              "@monthly": "0 0 1 * *", "@yearly": "0 0 1 1 *", "@annually": "0 0 1 1 *"}
+
+    def __init__(self, spec):
+        self.spec = spec
+        f = self.MACROS.get(spec.lower(), spec).split()
+        if len(f) != 5:
+            raise Fail(f"SCHEDULE: 5 cron fields such as '0 5 * * *' (daily at 05:00), @daily, or disabled, not {spec!r}")
+        self.minute, self.hour = self.field(f[0], 0, 59), self.field(f[1], 0, 23)
+        self.dom, self.month = self.field(f[2], 1, 31), self.field(f[3], 1, 12)
+        self.dow = {d % 7 for d in self.field(f[4], 0, 7)}
+        self.any_dom, self.any_dow = f[2] == "*", f[4] == "*"
+
+    def field(self, spec, lo, hi):
+        out = set()
+        for part in spec.split(","):
+            rng, slash, step = part.partition("/")
+            try:
+                step = int(step) if slash else 1
+                a, b = (lo, hi) if rng == "*" else map(int, rng.split("-")) if "-" in rng else (int(rng), hi if slash else int(rng))
+            except ValueError:
+                raise Fail(f"SCHEDULE: can't read {part!r} in {self.spec!r}")
+            if not (lo <= a <= b <= hi and step >= 1):
+                raise Fail(f"SCHEDULE: {part!r} is outside {lo}-{hi} in {self.spec!r}")
+            out.update(range(a, b + 1, step))
+        return out
+
+    def day_ok(self, d):
+        dom, dow = d.day in self.dom, (d.weekday() + 1) % 7 in self.dow
+        if self.any_dom or self.any_dow:   # cron: with both restricted, either one matching is enough
+            return dom and dow
+        return dom or dow
+
+    def next_after(self, t):
+        """The first scheduled time after epoch t."""
+        d = datetime.datetime.fromtimestamp(t).replace(second=0, microsecond=0) + datetime.timedelta(minutes=1)
+        for _ in range(200000):
+            if d.month not in self.month:
+                d = (d.replace(day=1, hour=0, minute=0) + datetime.timedelta(days=32)).replace(day=1)
+            elif not self.day_ok(d):
+                d = d.replace(hour=0, minute=0) + datetime.timedelta(days=1)
+            elif d.hour not in self.hour:
+                d = d.replace(minute=0) + datetime.timedelta(hours=1)
+            elif d.minute not in self.minute:
+                d += datetime.timedelta(minutes=1)
+            else:
+                return d.timestamp()
+        raise Fail(f"SCHEDULE: {self.spec!r} never runs")
+
+
+# --- Cert Warden ---------------------------------------------------------------------------------------------------
+class PinnedHTTPS(http.client.HTTPSConnection):
+    """HTTPS to CW_HOST, optionally connecting to CW_IP instead of looking it up; the certificate is always checked
+    against CW_HOST."""
+    def __init__(self, c, ctx):
+        super().__init__(c["host"], c["port"], context=ctx, timeout=30)
+        self.ip, self.ctx = c["ip"], ctx
+
+    def connect(self):
+        sock = socket.create_connection((self.ip or self.host, self.port), self.timeout)
+        self.sock = self.ctx.wrap_socket(sock, server_hostname=self.host)
+
+
+def download(c, kind, name, apikey):
+    ctx = ssl.create_default_context(cafile=c["ca"] or None)
+    ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+    # Like curl (the other certwarden-pull tools): the chain and the name are checked, but a home-made CA without
+    # every extension the strict X.509 rules want (key usage, for one) is still accepted.
+    ctx.verify_flags &= ~ssl.VERIFY_X509_STRICT
+    where = f"https://{c['host']}:{c['port']}{c['path']}" + (f" (via {c['ip']})" if c["ip"] else "")
+    conn = PinnedHTTPS(c, ctx)
+    try:
+        conn.request("GET", f"{c['path']}/api/v1/download/{kind}/{name}", headers={"X-API-Key": apikey,
+                                                                                    "User-Agent": f"{NAME}/{VERSION}"})
+        r = conn.getresponse()
+        body = r.read(1 << 20)
+    except ssl.SSLCertVerificationError as e:
+        raise Fail(f"Cert Warden's certificate isn't trusted at {where}: {e.verify_message} (CW_HOST must be a name on "
+                   "it; a private CA needs CW_CA_FILE)")
+    except (OSError, http.client.HTTPException) as e:
+        raise Fail(f"can't reach Cert Warden at {where}: {e}")
+    finally:
+        conn.close()
+    if r.status != 200:
+        why = {401: "wrong API key", 403: "API key not allowed", 404: "no such name, or not issued yet"}.get(r.status, "")
+        raise Fail(f"Cert Warden {kind}/{name}: HTTP {r.status}" + (f" ({why})" if why else ""))
+    return body
+
+
+def openssl(*args, data):
+    clean = {k: v for k, v in os.environ.items() if not k.startswith(("CW_CERT_APIKEY", "CW_KEY_APIKEY"))}
+    p = subprocess.run(["openssl", *args], input=data, capture_output=True, env=clean)   # no API keys in its env
+    return p.returncode, p.stdout.decode(errors="replace")
+
+
+def check(c, chain, key):
+    """Refuse anything that wouldn't work: not PEM, key not matching, names not covered, expiring soon."""
+    if b"-----BEGIN CERTIFICATE-----" not in chain:
+        raise Fail(f"Cert Warden's certificates/{c['cert']} is not a PEM certificate")
+    if b"PRIVATE KEY-----" not in key:
+        raise Fail(f"Cert Warden's privatekeys/{c['key']} is not a PEM private key")
+    rc, cert_pub = openssl("x509", "-noout", "-pubkey", data=chain)
+    rk, key_pub = openssl("pkey", "-pubout", "-passin", "pass:", data=key)
+    if rc or rk:
+        raise Fail("can't read the " + ("certificate" if rc else "private key (one with a passphrase can't be used)"))
+    if cert_pub != key_pub:
+        raise Fail(f"the private key doesn't belong to the certificate (CW_KEY {c['key']} vs CW_CERT {c['cert']})")
+    _, san = openssl("x509", "-noout", "-ext", "subjectAltName", data=chain)
+    have = [x.strip()[4:].lower() for x in san.replace("\n", ",").split(",") if x.strip().startswith("DNS:")]
+    missing = [n for n in c["names"] if not covered(n, have)]
+    if missing:
+        raise Fail(f"the certificate doesn't cover {', '.join(missing)} (it names {', '.join(have) or 'nothing'})")
+    rc, _ = openssl("x509", "-noout", "-checkend", str(c["min_hours"] * 3600), data=chain)
+    if rc:
+        raise Fail(f"the certificate expires within {c['min_hours']} hours ({cert_end(chain)}): renew it in Cert Warden")
+
+
+def covered(name, have):
+    return name in have or ("." in name and "*." + name.split(".", 1)[1] in have)
+
+
+def cert_end(chain):
+    return openssl("x509", "-noout", "-enddate", data=chain)[1].strip().removeprefix("notAfter=")
+
+
+def fingerprint(chain):
+    m = re.search(rb"-----BEGIN CERTIFICATE-----.*?-----END CERTIFICATE-----", chain, re.S)
+    der = re.sub(rb"-----[A-Z ]+-----|\s", b"", m[0]) if m else b""
+    return hashlib.sha256(der).hexdigest().upper() if der else ""
+
+
+# --- files ---------------------------------------------------------------------------------------------------------
+def write_file(c, rel, data, mode, folder=None):
+    """Replace DATA_DIR/rel (or folder/rel) in one step (a new file renamed over it), so a reader never sees half of it."""
+    path = os.path.join(folder or c["data"], rel)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), prefix=".new-")
+    try:
+        with os.fdopen(fd, "wb") as f:
+            os.fchmod(f.fileno(), mode)
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        if os.path.exists(tmp):
+            os.remove(tmp)
+        raise
+
+
+def current_chain(c):
+    """What was written last time (its certificate part), or b"" if any output file is missing."""
+    data = b""
+    for rel in (c["combined"], c["fullchain"], c["privkey"]):
+        if rel:
+            try:
+                with open(os.path.join(c["data"], rel), "rb") as f:
+                    data = data or (f.read() if rel != c["privkey"] else b"")
+            except OSError:
+                return b""
+    return data
+
+
+def load_state(c):
+    try:
+        with open(os.path.join(c["data"], c["state"])) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return {}
+
+
+def save_state(c, st):
+    write_file(c, c["state"], (json.dumps(st, indent=2) + "\n").encode(), 0o644)
+
+
+def stamp(t):
+    return datetime.datetime.fromtimestamp(t).astimezone().isoformat(timespec="seconds") if t else None
+
+
+# --- a pull --------------------------------------------------------------------------------------------------------
+def pull(c, why):
+    """Download, check, and write if it changed. Records the outcome in the state file; True if it worked."""
+    with open(LOCK, "w") as lk:
+        try:
+            fcntl.flock(lk, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            log("a pull is already running; not starting another")
+            return False
+        st, now = load_state(c), time.time()
+        st.update(version=VERSION, last_attempt=now, last_attempt_at=stamp(now), trigger=why)
+        try:
+            chain = download(c, "certificates", c["cert"], api_key(c, "cert")[0])
+            key = download(c, "privatekeys", c["key"], api_key(c, "key")[0])
+            check(c, chain, key)
+            fp = fingerprint(chain)
+            changed = fingerprint(current_chain(c)) != fp
+            if changed:   # the key before the certificate, the combined file last: each in one step
+                if c["privkey"]:
+                    write_file(c, c["privkey"], key, c["key_mode"])
+                if c["fullchain"]:
+                    write_file(c, c["fullchain"], chain, 0o644)
+                if c["combined"]:
+                    write_file(c, c["combined"], key.rstrip() + b"\n" + chain, c["key_mode"])
+                st.update(last_change=now, last_change_at=stamp(now))
+            names = [x.strip()[4:] for x in openssl("x509", "-noout", "-ext", "subjectAltName", data=chain)[1]
+                     .replace("\n", ",").split(",") if x.strip().startswith("DNS:")]
+            st.update(result="written" if changed else "unchanged", error="", last_success=now, last_success_at=stamp(now),
+                      fingerprint=fp, not_after=cert_end(chain), names=names,
+                      files=[f for f in (c["combined"], c["fullchain"], c["privkey"]) if f])
+            log(f"{'wrote' if changed else 'unchanged:'} {c['cert']} for {', '.join(names)}, expires {st['not_after']}, "
+                f"sha256 {fp[:16]}…" + (f" -> {', '.join(st['files'])}" if changed else "") + f" ({why})")
+            ok = True
+        except Fail as e:
+            st.update(result="failed", error=str(e))
+            log(f"ERROR {e} ({why}); the files are unchanged")
+            ok = False
+        save_state(c, st)
+        return ok
+
+
+# --- commands ------------------------------------------------------------------------------------------------------
+def drop_privileges(c):
+    """Started as root only to make DATA_DIR writable for RUN_UID: files then belong to that user (the key server's,
+    10001, by default), and the private key stays readable by it alone."""
+    if os.getuid() != 0 or c["uid"] == 0:
+        return
+    os.makedirs(c["data"], exist_ok=True)
+    os.chown(c["data"], c["uid"], c["gid"])
+    for rel in (c["combined"], c["fullchain"], c["privkey"], c["state"]):
+        p = os.path.join(c["data"], rel) if rel else ""
+        if p and os.path.exists(p):
+            os.chown(p, c["uid"], c["gid"])
+    os.makedirs(c["config"], mode=0o700, exist_ok=True)   # set-key's API keys: only this user can read them
+    os.chmod(c["config"], 0o700)                         # also a folder mounted from the host
+    for p in [c["config"]] + [os.path.join(c["config"], f) for _, f, _ in KEYS.values()]:
+        if os.path.exists(p):
+            os.chown(p, c["uid"], c["gid"])
+    os.setgroups([])
+    os.setgid(c["gid"])
+    os.setuid(c["uid"])
+
+
+def wait_until(t):
+    """Sleep until epoch t, or None for ever (in steps, so a changed clock is noticed). Returns "due", "now" (a
+    by-hand pull asked) or "stop"."""
+    while True:
+        for k in ("stop", "now"):
+            if FLAGS[k]:
+                FLAGS["now"] = False
+                return k
+        left = t - time.time() if t else 60
+        if left <= 0:
+            return "due"
+        WAKE.wait(min(left, 60))
+        WAKE.clear()
+
+
+def signalled(k):
+    def handler(*_):
+        FLAGS[k] = True
+        WAKE.set()
+    return handler
+
+
+def next_run(c, after):
+    """The next scheduled pull after epoch after, with its random delay; None when SCHEDULE is disabled."""
+    return c["cron"].next_after(after) + random.randint(0, c["delay"]) if c["cron"] else None
+
+
+def cmd_run(c):
+    signal.signal(signal.SIGTERM, signalled("stop"))
+    signal.signal(signal.SIGINT, signalled("stop"))
+    signal.signal(signal.SIGUSR1, signalled("now"))
+    st, now = load_state(c), time.time()
+    log(f"{NAME} {VERSION}: {c['cert']} from https://{c['host']}:{c['port']}{c['path']}"
+        + (f" via {c['ip']}" if c["ip"] else "") + f", schedule {c['schedule'] if c['cron'] else 'disabled'}"
+        + (f" (+ up to {c['delay']} s)" if c["cron"] and c["delay"] else "") + f", writing to {c['data']}: "
+        + ", ".join(f for f in (c["combined"], c["fullchain"], c["privkey"]) if f) + f" as uid {os.getuid()}")
+    last = st.get("last_attempt")
+    missed = not last or st.get("result") == "failed" or (c["cron"] and c["cron"].next_after(last) <= now)
+    if c["on_start"] == "always" or (c["on_start"] == "missed" and missed):
+        due = now
+        why = "start" if c["on_start"] == "always" else ("first run" if not last else "last pull failed"
+                                                       if st.get("result") == "failed" else "missed while stopped")
+    else:
+        due, why = next_run(c, now), "schedule"
+    while True:
+        st = load_state(c)   # status shows it, also right after a restart
+        st["next_run_at"] = stamp(due)
+        save_state(c, st)
+        if due is None:
+            log("SCHEDULE is disabled: pulling only when asked (certwarden-pull pull)")
+        elif due > time.time() + 1:
+            log(f"next pull {stamp(due)}")
+        got = wait_until(due)
+        if got == "stop":
+            break
+        ok, now = pull(c, "by hand" if got == "now" else why), time.time()
+        due, why = next_run(c, now), "schedule"
+        if not ok and c["retry"] and (due is None or now + c["retry"] < due):   # a failure: try again sooner
+            due, why = now + c["retry"], "retry"
+    log("stopping")
+
+
+def loop_running():
+    """Is PID 1 this tool's scheduler (docker exec into its container)?"""
+    try:
+        with open("/proc/1/cmdline", "rb") as f:
+            args = f.read().split(b"\0")
+    except OSError:
+        return False
+    return os.getpid() != 1 and any(a.endswith(b"certwarden-pull") for a in args) and b"pull" not in args[1:]
+
+
+def cmd_pull(c):
+    """Pull now. In the container, the running scheduler does it (so it is in the container's log, and never two at
+    once): ask it, wait for its result, and print it."""
+    sys.exit(0 if pull_now(c) else 1)
+
+
+def pull_now(c):
+    if not loop_running():
+        return pull(c, "by hand")
+    before = load_state(c).get("last_attempt") or 0
+    os.kill(1, signal.SIGUSR1)
+    for _ in range(240):
+        time.sleep(0.5)
+        st = load_state(c)
+        if (st.get("last_attempt") or 0) > before and st.get("trigger") == "by hand" and "next_run_at" in st:
+            print(f"{st['result']}" + (f": {st['error']}" if st.get("error") else
+                                       f": {', '.join(st.get('names', []))}, expires {st.get('not_after')}"))
+            return st["result"] != "failed"
+    print("no answer from the running certwarden-pull within 2 minutes: see docker logs")
+    return False
+
+
+def mounted(path):
+    try:
+        with open("/proc/self/mountinfo") as f:
+            return any(line.split()[4] == path for line in f)
+    except OSError:
+        return True
+
+
+def cmd_set_key(c, which, arg):
+    """Save an API key in CONFIG_DIR, then pull once both keys are there."""
+    var, fname, noun = KEYS[which]
+    path = os.path.join(c["config"], fname)
+    if arg == "remove":
+        try:
+            os.remove(path)
+            print(f"removed the {noun}'s API key ({path})")
+        except FileNotFoundError:
+            print(f"no {noun} API key saved in {c['config']}")
+        return
+    if env(var) or env(var + "_FILE"):
+        print(f"note: {var}{'' if env(var) else '_FILE'} is set in the container's environment, and takes precedence "
+              "over the key saved here: remove it there for this one to be used")
+    if sys.stdin.isatty():
+        v = getpass.getpass(f"The {noun}'s API key from Cert Warden (not shown): ")
+    else:
+        v = sys.stdin.readline()
+    v = v.strip()
+    if not v or re.search(r"\s", v):
+        sys.exit(f"{NAME}: nothing saved: the API key is empty or has spaces")
+    write_file(c, fname, (v + "\n").encode(), 0o600, folder=c["config"])
+    print(f"saved the {noun}'s API key in {path} (only uid {os.getuid()} can read it)")
+    if not mounted(c["config"]):
+        print(f"WARNING: {c['config']} is not a mounted folder, so the key is lost when the container is recreated: "
+              f"mount one there (such as ./certwarden-pull:{c['config']}) and set it again")
+    other = "key" if which == "cert" else "cert"
+    try:
+        api_key(c, other)
+    except Fail:
+        print(f"now the {KEYS[other][2]}'s: certwarden-pull set-key {other}")
+        return
+    print("pulling with it now...")
+    sys.exit(0 if pull_now(c) else 1)
+
+
+def cmd_status(c):
+    st = load_state(c)
+    print(f"{NAME} {VERSION}")
+    print(f"  Cert Warden: https://{c['host']}:{c['port']}{c['path']}" + (f" (connecting to {c['ip']})" if c["ip"] else "")
+          + f"  certificate {c['cert']}, key {c['key']}" + (f"  names: {' '.join(c['names'])}" if c["names"] else ""))
+    for which, (_, _, noun) in KEYS.items():
+        try:
+            print(f"  {noun} API key: set ({api_key(c, which)[1]})")
+        except Fail as e:
+            print(f"  {noun} API key: {e}")
+    print(f"  writes: {', '.join(f for f in (c['combined'], c['fullchain'], c['privkey']) if f)} in {c['data']}  "
+          f"(key mode {c['key_mode']:o}, uid {c['uid']})")
+    print(f"  schedule: {c['schedule'] if c['cron'] else 'disabled'}" + (f", + up to {c['delay']} s" if c["cron"] else "")
+          + f"; retry after a failure: {c['retry']} s; at start: {c['on_start']}")
+    if not st:
+        print("  last pull: never")
+        return
+    print(f"  last pull: {st.get('last_attempt_at')} ({st.get('trigger')}): {st.get('result')}"
+          + (f": {st['error']}" if st.get("error") else ""))
+    print(f"  last success: {st.get('last_success_at') or 'never'}; last change: {st.get('last_change_at') or 'never'}")
+    if st.get("fingerprint"):
+        print(f"  certificate: {', '.join(st.get('names', []))}, expires {st.get('not_after')}, sha256 {st['fingerprint']}")
+    if st.get("next_run_at"):
+        print(f"  next pull: {st['next_run_at']}")
+
+
+def cmd_health(c):
+    st = load_state(c)
+    if not st:
+        sys.exit("no pull yet")
+    if st.get("result") == "failed":
+        sys.exit(f"last pull failed: {st.get('error')}")
+    chain = current_chain(c)
+    if not chain or openssl("x509", "-noout", "-checkend", "0", data=chain)[0]:
+        sys.exit("the written certificate is missing or expired")
+    print(f"ok: {st.get('result')} {st.get('last_attempt_at')}, expires {st.get('not_after')}")
+
+
+def main(argv):
+    cmd = argv[1] if len(argv) > 1 else "run"
+    if cmd in ("version", "--version"):
+        return print(f"{NAME} {VERSION}")
+    if cmd not in ("run", "pull", "status", "health", "next", "set-key") or (
+            cmd == "set-key" and (len(argv) < 3 or argv[2] not in KEYS or argv[3:] not in ([], ["remove"]))):
+        print(__doc__.strip().split("\n\n")[1], file=sys.stderr)
+        sys.exit(1)
+    try:
+        c = settings()
+        if cmd == "next":
+            if not c["cron"]:
+                return print("SCHEDULE is disabled")
+            t = time.time()
+            for _ in range(int(argv[2]) if len(argv) > 2 else 5):
+                t = c["cron"].next_after(t)
+                print(stamp(t))
+            return
+        if cmd in ("run", "pull", "set-key"):   # the ones that write
+            drop_privileges(c)
+        if cmd == "run":
+            cmd_run(c)
+        elif cmd == "pull":
+            cmd_pull(c)
+        elif cmd == "set-key":
+            cmd_set_key(c, argv[2], argv[3] if len(argv) > 3 else "")
+        elif cmd == "status":
+            cmd_status(c)
+        else:
+            cmd_health(c)
+    except Fail as e:
+        log(f"ERROR {e}")
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    main(sys.argv)

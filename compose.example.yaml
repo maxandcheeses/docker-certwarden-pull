@@ -1,0 +1,35 @@
+# certwarden-pull beside the Remote Keyfile key server: it keeps ./web-cert/fullchain.pem and privkey.pem up to date, and the key
+# server serves it as its web UI certificate (WEB_CERT), picking up each new one on its own.
+#   mkdir web-cert && docker compose up -d, then set the two API keys (see certwarden-pull below)
+name: keyserver
+services:
+  keyserver:
+    image: ghcr.io/maxandcheeses/remote-keyfile-keyserver:latest
+    container_name: remote-keyfile-keyserver
+    restart: unless-stopped
+    ports:
+      - "8443:8443"   # API (mutual TLS): the Unraid servers; always the key server's own certificate
+      - "443:8444"    # web UI: served with fullchain.pem + privkey.pem once they are there
+    environment:
+      SERVER_NAMES: "192.168.1.50"
+      WEB_CERT: /web-cert/fullchain.pem   # its key: WEB_KEY, by default privkey.pem beside it
+    volumes:
+      - ./data:/data
+      - ./web-cert:/web-cert:ro   # the folder, not the files: new ones replace the old by renaming
+
+  certwarden-pull:
+    image: ghcr.io/maxandcheeses/certwarden-pull:latest
+    container_name: certwarden-pull
+    restart: unless-stopped
+    environment:
+      CW_HOST: certwarden.lan                 # the name on Cert Warden's own certificate
+      # CW_IP: 192.168.1.20                   # connect here instead of looking CW_HOST up (still checked as CW_HOST)
+      # CW_CA_FILE: /ca.pem                   # if Cert Warden's certificate is from your own CA (mount it)
+      CW_CERT: keyserver                      # the certificate's name in Cert Warden (the key: CW_KEY, default the same)
+      NAMES: keyserver.lan                    # optional: refuse a certificate that doesn't cover these
+      SCHEDULE: "0 5 * * *"                   # daily at 05:00 (TZ), plus up to RANDOM_DELAY
+      TZ: America/New_York
+    volumes:
+      - ./web-cert:/data
+      - ./certwarden-pull:/config             # the API keys, saved with:
+      #   docker exec -it certwarden-pull certwarden-pull set-key cert   (then: set-key key)
