@@ -37,7 +37,7 @@ import tempfile
 import threading
 import time
 
-VERSION = "2026.12.07.1"
+VERSION = "2026.12.07.2"
 NAME = "certwarden-pull"
 LOCK = f"/tmp/{NAME}.lock"
 NAME_RE = re.compile(r"^[A-Za-z0-9._-]+$")

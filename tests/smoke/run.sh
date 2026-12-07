@@ -170,7 +170,8 @@ out=$(H hook1 -e "ON_CHANGE_EXEC=$T-target: touch /tmp/hooked; $T-target: echo c
 expect "ON_CHANGE_EXEC: runs in the container after writing (as uid 10001, through the socket's group)" "wrote node.*ran in $T-target: touch /tmp/hooked.*ran in $T-target: echo cache cleared: cache cleared" "$(tr '\n' ' ' <<<"$out")"
 is "...the command really ran there" docker exec $T-target test -f /tmp/hooked
 out=$(H hook1 -e "ON_CHANGE_EXEC=$T-target: touch /tmp/hooked2")
-is "...not again when the certificate is unchanged" sh -c "grep -q 'unchanged: node' <<<'$out' && ! grep -q 'ran in' <<<'$out'"
+# shellcheck disable=SC2016  # $1 is the inner bash's
+is "...not again when the certificate is unchanged" bash -c '[[ $1 == *"unchanged: node"* && $1 != *"ran in"* ]]' _ "$out"
 is "...(nothing ran)" docker exec $T-target sh -c '! test -e /tmp/hooked2'
 expect "a missing container: the files are still written, the error is logged" "wrote node.*ERROR after the new certificate: $T-nope: no such container \(trying again at the next pull\)" \
   "$(H hook2 -e "ON_CHANGE_EXEC=$T-nope: true" | tr '\n' ' ')"
