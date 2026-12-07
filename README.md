@@ -134,6 +134,9 @@ tests/smoke/run.sh     # Docker, about a minute: against a mock Cert Warden, and
                        # is beside this repo (../unraid-remote-keyfile, or KEYSERVER_DIR)
 ```
 
+To release: set `VERSION` in `certwarden-pull`, commit, and push a tag `v<VERSION>`. The Release workflow runs the
+smoke test, then publishes `ghcr.io/maxandcheeses/certwarden-pull:<VERSION>` and `:latest` (amd64 and arm64).
+
 ## License
 
 [GPL-3.0](LICENSE)
