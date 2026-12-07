@@ -2,7 +2,9 @@
 """certwarden-pull for Docker: pulls a certificate and its private key from Cert Warden (its HTTPS API, one API
 key each) on a schedule, checks them, and writes them to a mounted folder for another container to use. Built for
 the Remote Keyfile key server's web UI (WEB_CERT: fullchain.pem and privkey.pem, which it reloads on its own), but the
-file names are settings.
+file names are settings, and it can also write the leaf and chain apart, one combined PEM file, a PKCS#12 (.pfx)
+file, or fields in a JSON file, for other software. After a new certificate it can run a command in another
+container, or restart one (ON_CHANGE_EXEC, ON_CHANGE_RESTART: the Docker socket).
 
   certwarden-pull run        the container's command: pull on SCHEDULE, and at start when a run was missed
   certwarden-pull pull       pull once now (docker exec), whatever the schedule
@@ -15,6 +17,7 @@ file names are settings.
 Settings come from the environment (see README.md). Nothing is written but the files named there and the state
 file, all in DATA_DIR; API keys are never logged or written.
 """
+import base64
 import datetime
 import fcntl
 import getpass
@@ -24,6 +27,7 @@ import json
 import os
 import random
 import re
+import shlex
 import signal
 import socket
 import ssl
@@ -33,7 +37,7 @@ import tempfile
 import threading
 import time
 
-VERSION = "2026.12.07"
+VERSION = "2026.12.07.1"
 NAME = "certwarden-pull"
 LOCK = f"/tmp/{NAME}.lock"
 NAME_RE = re.compile(r"^[A-Za-z0-9._-]+$")
@@ -107,6 +111,48 @@ def out_name(v, k):
     return v
 
 
+# The outputs, in the order they are written: the key first, then the certificate's files, those holding both last.
+OUTPUTS = (("privkey", "KEY_FILE", "privkey.pem", "private key"), ("leaf", "LEAF_FILE", "", "certificate alone"),
+           ("chain", "CHAIN_FILE", "", "chain"), ("fullchain", "CERT_FILE", "fullchain.pem", "full chain"),
+           ("combined", "COMBINED_FILE", "", "combined PEM"), ("pfx", "PFX_FILE", "", "PKCS#12"),
+           ("json", "JSON_FILE", "", "JSON"))
+SECRETS = ("CW_CERT_APIKEY", "CW_KEY_APIKEY", "PFX_PASSWORD")   # never in openssl's environment (prefixes)
+
+
+CONTAINER_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}")
+
+
+def exec_entries(v):
+    """ON_CHANGE_EXEC split into commands (word lists) at each ; outside quotes."""
+    lex = shlex.shlex(v, posix=True, punctuation_chars=";")
+    lex.whitespace_split = True
+    out, cur = [], []
+    try:
+        for tok in lex:
+            if tok and set(tok) == {";"}:
+                out, cur = out + [cur] if cur else out, []
+            else:
+                cur.append(tok)
+    except ValueError as e:
+        raise Fail(f"ON_CHANGE_EXEC: can't read {v!r}: {e}")
+    return out + [cur] if cur else out
+
+
+def json_field(v, k):
+    """A JSON field: a name, or names joined by / for one inside an object (tls/cert); blank for none."""
+    if v and (v.startswith("/") or v.endswith("/") or "//" in v or re.search(r"[\x00-\x1f]", v)):
+        raise Fail(f"{k}: a field name, or names joined by / for a nested one (such as tls/cert), not {v!r}")
+    return v
+
+
+def yes(v, k):
+    if v.lower() in ("", "no", "false", "0", "off"):
+        return False
+    if v.lower() in ("yes", "true", "1", "on"):
+        return True
+    raise Fail(f"{k}: yes or no, not {v!r}")
+
+
 def settings():
     c = {"host": env("CW_HOST"), "ip": env("CW_IP"), "path": env("CW_PATH", "/certwarden").rstrip("/"),
          "ca": env("CW_CA_FILE"), "cert": env("CW_CERT"), "names": env("NAMES").replace(",", " ").lower().split(),
@@ -150,14 +196,57 @@ def settings():
         raise Fail("KEY_MODE: 600 or 640 (the private key is never readable by everyone)")
     c["delay"] = duration(env("RANDOM_DELAY", "15m"), "RANDOM_DELAY")
     c["retry"] = duration(env("RETRY_AFTER", "1h"), "RETRY_AFTER")
-    c["fullchain"] = out_name(env("CERT_FILE", "fullchain.pem"), "CERT_FILE")
-    c["privkey"] = out_name(env("KEY_FILE", "privkey.pem"), "KEY_FILE")
-    c["combined"] = out_name(env("COMBINED_FILE"), "COMBINED_FILE")
+    c["out"] = {kind: out_name(env(var, default), var) for kind, var, default, _ in OUTPUTS}
+    c["out"] = {kind: rel for kind, rel in c["out"].items() if rel}   # the ones set, in writing order
     c["state"] = out_name(env("STATE_FILE", "certwarden-pull.json"), "STATE_FILE") or "certwarden-pull.json"
-    if not (c["combined"] or c["fullchain"] or c["privkey"]):
-        raise Fail("nothing to write: set CERT_FILE and KEY_FILE, or COMBINED_FILE")
+    if not c["out"]:
+        raise Fail("nothing to write: set CERT_FILE and KEY_FILE, or another *_FILE (see README.md)")
+    names = list(c["out"].values()) + [c["state"]]
+    for rel in names:
+        if names.count(rel) > 1:
+            raise Fail(f"{rel} is named by two settings (*_FILE, STATE_FILE): each needs its own file")
+    c["order"] = env("COMBINED_ORDER", "key-first").lower()
+    if c["order"] not in ("key-first", "cert-first"):
+        raise Fail("COMBINED_ORDER: key-first (default) or cert-first")
+    c["pfx_name"] = env("PFX_NAME") or c["cert"]
+    c["pfx_legacy"] = yes(env("PFX_LEGACY"), "PFX_LEGACY")
+    c["pfx_pass"], c["pfx_pass_src"] = env("PFX_PASSWORD"), "PFX_PASSWORD"
+    if not c["pfx_pass"] and env("PFX_PASSWORD_FILE"):   # read now, while still root (Docker secrets)
+        try:
+            with open(env("PFX_PASSWORD_FILE")) as f:
+                c["pfx_pass"], c["pfx_pass_src"] = f.read().rstrip("\r\n"), "PFX_PASSWORD_FILE"
+        except OSError as e:
+            raise Fail(f"PFX_PASSWORD_FILE: can't read {e.filename}: {e.strerror}")
+    if not c["pfx_pass"]:
+        c["pfx_pass_src"] = ""
+    c["json_enc"] = env("JSON_ENCODING", "pem").lower()
+    if c["json_enc"] not in ("pem", "base64"):
+        raise Fail("JSON_ENCODING: pem (the PEM text, line breaks and all) or base64 (the PEM text, base64-encoded)")
+    c["json_fields"] = {what: json_field(env(var, default), var) for what, var, default in
+                        (("fullchain", "JSON_CERT_FIELD", "cert"), ("privkey", "JSON_KEY_FIELD", "key"),
+                         ("chain", "JSON_CHAIN_FIELD", ""), ("leaf", "JSON_LEAF_FIELD", ""))}
+    c["json_fields"] = {what: f for what, f in c["json_fields"].items() if f}
+    fields = list(c["json_fields"].values())
+    if "json" in c["out"]:
+        if not fields:
+            raise Fail("JSON_FILE: set at least one of JSON_CERT_FIELD, JSON_KEY_FIELD, JSON_CHAIN_FIELD, JSON_LEAF_FIELD")
+        for a in fields:
+            if any(b != a and b.startswith(a + "/") for b in fields) or fields.count(a) > 1:
+                raise Fail(f"JSON_*_FIELD: {a!r} is used twice, or also holds another field")
     if c["on_start"] not in ("missed", "always", "never"):
         raise Fail("RUN_ON_START: missed (default), always or never")
+    c["exec"], c["restart"] = [], env("ON_CHANGE_RESTART").replace(",", " ").split()
+    for entry in exec_entries(env("ON_CHANGE_EXEC")):
+        name, colon, first = entry[0].partition(":")
+        argv = ([first] if first else []) + entry[1:]
+        if not colon or not CONTAINER_RE.fullmatch(name) or not argv:
+            raise Fail(f"ON_CHANGE_EXEC: container: command (several split by ;), such as 'emqx: emqx ctl pem_cache "
+                       f"clean all', not {shlex.join(entry)!r}")
+        c["exec"].append((name, argv))
+    for name in c["restart"]:
+        if not CONTAINER_RE.fullmatch(name):
+            raise Fail(f"ON_CHANGE_RESTART: container names (spaces or commas), not {name!r}")
+    c["docker"] = env("DOCKER_SOCKET", "/var/run/docker.sock")
     c["cron"] = None if c["schedule"].lower() in ("", "disabled", "off") else Cron(c["schedule"])
     return c
 
@@ -255,10 +344,24 @@ def download(c, kind, name, apikey):
     return body
 
 
-def openssl(*args, data):
-    clean = {k: v for k, v in os.environ.items() if not k.startswith(("CW_CERT_APIKEY", "CW_KEY_APIKEY"))}
-    p = subprocess.run(["openssl", *args], input=data, capture_output=True, env=clean)   # no API keys in its env
-    return p.returncode, p.stdout.decode(errors="replace")
+def openssl(*args, data, password=None, fd_data=None, binary=False):
+    """Run openssl with data on stdin. password: given to it as env:CWP_PASS (never on its command line); fd_data: the
+    bytes openssl reads from the file /dev/fd/FD, FD replacing {fd} in args (a pipe, so a key never touches disk)."""
+    clean = {k: v for k, v in os.environ.items() if not k.startswith(SECRETS)}   # no API keys in its env
+    if password is not None:
+        clean["CWP_PASS"] = password
+    fds = ()
+    if fd_data is not None:
+        r, w = os.pipe()
+        os.write(w, fd_data)   # a key and a chain: well within a pipe's buffer
+        os.close(w)
+        fds, args = (r,), [a.replace("{fd}", str(r)) for a in args]
+    try:
+        p = subprocess.run(["openssl", *args], input=data, capture_output=True, env=clean, pass_fds=fds)
+    finally:
+        for fd in fds:
+            os.close(fd)
+    return p.returncode, p.stdout if binary else p.stdout.decode(errors="replace")
 
 
 def check(c, chain, key):
@@ -316,17 +419,120 @@ def write_file(c, rel, data, mode, folder=None):
         raise
 
 
-def current_chain(c):
-    """What was written last time (its certificate part), or b"" if any output file is missing."""
-    data = b""
-    for rel in (c["combined"], c["fullchain"], c["privkey"]):
-        if rel:
+def split_chain(chain):
+    """(the certificate alone, the rest of the chain), each PEM."""
+    certs = re.findall(rb"-----BEGIN CERTIFICATE-----.*?-----END CERTIFICATE-----", chain, re.S)
+    return certs[0] + b"\n", b"".join(x + b"\n" for x in certs[1:])
+
+
+def get_field(doc, field):
+    for part in field.split("/"):
+        if not isinstance(doc, dict) or part not in doc:
+            return None
+        doc = doc[part]
+    return doc
+
+
+def set_field(doc, field, value, rel):
+    *parents, last = field.split("/")
+    for part in parents:
+        doc = doc.setdefault(part, {})
+        if not isinstance(doc, dict):
+            raise Fail(f"JSON_FILE {rel}: {part!r} isn't an object, so {field!r} can't go in it; not replacing the file")
+    doc[last] = value
+
+
+def make_pfx(c, chain, key):
+    pw = ["-passout", "env:CWP_PASS"] if c["pfx_pass"] else ["-passout", "pass:"]
+    old = ["-certpbe", "PBE-SHA1-3DES", "-keypbe", "PBE-SHA1-3DES", "-macalg", "sha1"] if c["pfx_legacy"] else []
+    rc, out = openssl("pkcs12", "-export", "-inkey", "/dev/fd/{fd}", "-name", c["pfx_name"], *pw, *old, data=chain,
+                      password=c["pfx_pass"] or None, fd_data=key, binary=True)
+    if rc or not out:
+        raise Fail("openssl couldn't make the PKCS#12 file (PFX_FILE)")
+    return out
+
+
+def make_json(c, pem):
+    """JSON_FILE with our fields set in it, keeping everything else already there."""
+    rel = c["out"]["json"]
+    try:
+        with open(os.path.join(c["data"], rel), "rb") as f:
+            raw = f.read()
+        doc = json.loads(raw) if raw.strip() else {}
+    except FileNotFoundError:
+        doc = {}
+    except (OSError, ValueError) as e:
+        raise Fail(f"JSON_FILE {rel}: can't read it as JSON ({e}); not replacing it")
+    if not isinstance(doc, dict):
+        raise Fail(f"JSON_FILE {rel}: holds JSON but not an object ({{...}}); not replacing it")
+    for what, field in c["json_fields"].items():
+        v = pem[what]
+        set_field(doc, field, (base64.b64encode(v) if c["json_enc"] == "base64" else v).decode(), rel)
+    return (json.dumps(doc, indent=2) + "\n").encode()
+
+
+def render(c, chain, key):
+    """{file: (contents, mode)} for every output, in writing order. All are made before any is written."""
+    leaf, rest = split_chain(chain)
+    wants_chain = "chain" in c["out"] or ("json" in c["out"] and "chain" in c["json_fields"])
+    if wants_chain and not rest:
+        raise Fail("CHAIN_FILE / JSON_CHAIN_FIELD: Cert Warden's certificate came without its chain (no intermediate "
+                   "certificates after it)")
+    pem = {"fullchain": chain, "privkey": key, "leaf": leaf, "chain": rest}
+    out = {}
+    for kind, rel in c["out"].items():
+        if kind in pem:
+            out[rel] = (pem[kind], c["key_mode"] if kind == "privkey" else 0o644)
+        elif kind == "combined":
+            parts = (key, chain) if c["order"] == "key-first" else (chain, key)
+            out[rel] = (b"".join(p.rstrip() + b"\n" for p in parts), c["key_mode"])
+        elif kind == "pfx":
+            out[rel] = (make_pfx(c, chain, key), c["key_mode"])
+        else:
+            out[rel] = (make_json(c, pem), c["key_mode"] if "privkey" in c["json_fields"] else 0o644)
+    return out
+
+
+def output_settings(c):
+    """What decides the outputs' contents (no secrets): a change rewrites them although the certificate didn't."""
+    keep = {"out": c["out"], "order": c["order"], "pfx": [c["pfx_name"], c["pfx_legacy"]], "key_mode": c["key_mode"],
+            "json": [c["json_enc"], c["json_fields"]]}
+    return hashlib.sha256(json.dumps(keep, sort_keys=True).encode()).hexdigest()[:16]
+
+
+def written_chain(c):
+    """The certificate chain as written last time (PEM; from the first output that holds it), or b"" if any output
+    is missing or can't be read back (a JSON file without our fields, a PKCS#12 file the password doesn't open)."""
+    found = b""
+    for kind, rel in c["out"].items():
+        try:
+            with open(os.path.join(c["data"], rel), "rb") as f:
+                data = f.read()
+        except OSError:
+            return b""
+        if kind == "json":
             try:
-                with open(os.path.join(c["data"], rel), "rb") as f:
-                    data = data or (f.read() if rel != c["privkey"] else b"")
-            except OSError:
+                doc = json.loads(data)
+            except ValueError:
                 return b""
-    return data
+            vals = {what: get_field(doc, field) for what, field in c["json_fields"].items()}
+            if not all(isinstance(v, str) for v in vals.values()):
+                return b""
+            data = vals.get("fullchain") or vals.get("leaf") or ""
+            try:
+                data = base64.b64decode(data, validate=True) if c["json_enc"] == "base64" else data.encode()
+            except ValueError:
+                return b""
+        elif kind == "pfx":
+            pw = ["-passin", "env:CWP_PASS"] if c["pfx_pass"] else ["-passin", "pass:"]
+            rc, data = openssl("pkcs12", "-nokeys", "-clcerts", *pw, data=data, password=c["pfx_pass"] or None,
+                               binary=True)
+            if rc:
+                return b""
+        elif kind in ("chain", "privkey"):
+            continue
+        found = found or (data if b"-----BEGIN CERTIFICATE-----" in data else b"")
+    return found
 
 
 def load_state(c):
@@ -345,6 +551,92 @@ def stamp(t):
     return datetime.datetime.fromtimestamp(t).astimezone().isoformat(timespec="seconds") if t else None
 
 
+# --- after a change: other containers (the Docker Engine API on its socket) ----------------------------------------
+class DockerAPI(http.client.HTTPConnection):
+    def __init__(self, path, timeout):
+        super().__init__("docker", timeout=timeout)
+        self.path = path
+
+    def connect(self):
+        self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.sock.settimeout(self.timeout)
+        self.sock.connect(self.path)
+
+
+def docker(c, method, path, body=None, timeout=60):
+    """(status, body) of one Docker Engine API call."""
+    conn = DockerAPI(c["docker"], timeout)
+    try:
+        conn.request(method, path, body=json.dumps(body) if body is not None else None,
+                     headers={"Content-Type": "application/json", "User-Agent": f"{NAME}/{VERSION}"})
+        r = conn.getresponse()
+        return r.status, r.read()
+    except (OSError, http.client.HTTPException) as e:
+        why = e.strerror if isinstance(e, OSError) and e.strerror else e
+        raise Fail(f"can't use the Docker socket {c['docker']}: {why} (mount it: -v /var/run/docker.sock:"
+                   f"{c['docker']})")
+    finally:
+        conn.close()
+
+
+def docker_error(status, body, name):
+    try:
+        msg = json.loads(body).get("message", "")
+    except (ValueError, AttributeError):
+        msg = body[:200].decode(errors="replace")
+    return f"{name}: " + ("no such container" if status == 404 else f"Docker said HTTP {status}: {msg}")
+
+
+def demux(raw):
+    """The text of a Docker exec stream (8-byte frame headers when there is no TTY)."""
+    out, i = b"", 0
+    while i + 8 <= len(raw) and raw[i] in (0, 1, 2) and raw[i + 1:i + 4] == b"\0\0\0":
+        n = int.from_bytes(raw[i + 4:i + 8], "big")
+        out, i = out + raw[i + 8:i + 8 + n], i + 8 + n
+    return (out if i else raw).decode(errors="replace").strip()
+
+
+def exec_in(c, name, argv):
+    st, body = docker(c, "POST", f"/containers/{name}/exec", {"Cmd": argv, "AttachStdout": True, "AttachStderr": True})
+    if st != 201:
+        raise Fail(docker_error(st, body, name))
+    xid = json.loads(body)["Id"]
+    st, body = docker(c, "POST", f"/exec/{xid}/start", {"Detach": False, "Tty": False}, timeout=300)
+    if st != 200:
+        raise Fail(docker_error(st, body, name))
+    out = demux(body)
+    st, info = docker(c, "GET", f"/exec/{xid}/json")
+    code = json.loads(info).get("ExitCode") if st == 200 else None
+    line = " ".join(out.split())[:200]
+    if code != 0:
+        raise Fail(f"{name}: {shlex.join(argv)} exited {code}" + (f": {line}" if line else ""))
+    return line
+
+
+def on_change(c, st):
+    """ON_CHANGE_EXEC, then ON_CHANGE_RESTART. A failure is logged and recorded, and they are all tried again at the
+    next pull; the pull itself still counts as done (its files are written)."""
+    errors = []
+    for name, argv in c["exec"]:
+        try:
+            out = exec_in(c, name, argv)
+            log(f"ran in {name}: {shlex.join(argv)}" + (f": {out}" if out else ""))
+        except (Fail, ValueError, KeyError) as e:
+            errors.append(str(e))
+    for name in c["restart"]:
+        try:
+            status, body = docker(c, "POST", f"/containers/{name}/restart?t=30", timeout=120)
+            if status != 204:
+                raise Fail(docker_error(status, body, name))
+            log(f"restarted {name}")
+        except Fail as e:
+            errors.append(str(e))
+    for e in errors:
+        log(f"ERROR after the new certificate: {e} (trying again at the next pull)")
+    now = time.time()
+    st.update(on_change_at=stamp(now), on_change_error="; ".join(errors), on_change_pending=bool(errors))
+
+
 # --- a pull --------------------------------------------------------------------------------------------------------
 def pull(c, why):
     """Download, check, and write if it changed. Records the outcome in the state file; True if it worked."""
@@ -360,24 +652,34 @@ def pull(c, why):
             chain = download(c, "certificates", c["cert"], api_key(c, "cert")[0])
             key = download(c, "privatekeys", c["key"], api_key(c, "key")[0])
             check(c, chain, key)
-            fp = fingerprint(chain)
-            changed = fingerprint(current_chain(c)) != fp
-            if changed:   # the key before the certificate, the combined file last: each in one step
-                if c["privkey"]:
-                    write_file(c, c["privkey"], key, c["key_mode"])
-                if c["fullchain"]:
-                    write_file(c, c["fullchain"], chain, 0o644)
-                if c["combined"]:
-                    write_file(c, c["combined"], key.rstrip() + b"\n" + chain, c["key_mode"])
-                st.update(last_change=now, last_change_at=stamp(now))
+            fp, sig = fingerprint(chain), output_settings(c)
+            changed = fingerprint(written_chain(c)) != fp or st.get("output_settings") != sig
+            if changed:   # every file made first; then the key before the certificate, those with both last
+                files = render(c, chain, key)
+                for rel in files:
+                    folder = os.path.dirname(os.path.join(c["data"], rel))
+                    try:
+                        os.makedirs(folder, exist_ok=True)
+                    except OSError as e:
+                        raise Fail(f"can't make the folder {folder}: {e.strerror}")
+                    if not os.access(folder, os.W_OK):
+                        raise Fail(f"can't write in {folder} as uid {os.getuid()}: give it to that user (or RUN_UID)")
+                for rel, (data, mode) in files.items():
+                    try:
+                        write_file(c, rel, data, mode)
+                    except OSError as e:
+                        raise Fail(f"can't write {rel}: {e.strerror}")
+                st.update(last_change=now, last_change_at=stamp(now), output_settings=sig)
             names = [x.strip()[4:] for x in openssl("x509", "-noout", "-ext", "subjectAltName", data=chain)[1]
                      .replace("\n", ",").split(",") if x.strip().startswith("DNS:")]
             st.update(result="written" if changed else "unchanged", error="", last_success=now, last_success_at=stamp(now),
                       fingerprint=fp, not_after=cert_end(chain), names=names,
-                      files=[f for f in (c["combined"], c["fullchain"], c["privkey"]) if f])
+                      files=list(c["out"].values()))
             log(f"{'wrote' if changed else 'unchanged:'} {c['cert']} for {', '.join(names)}, expires {st['not_after']}, "
                 f"sha256 {fp[:16]}…" + (f" -> {', '.join(st['files'])}" if changed else "") + f" ({why})")
             ok = True
+            if (c["exec"] or c["restart"]) and (changed or st.get("on_change_pending")):
+                on_change(c, st)
         except Fail as e:
             st.update(result="failed", error=str(e))
             log(f"ERROR {e} ({why}); the files are unchanged")
@@ -394,16 +696,19 @@ def drop_privileges(c):
         return
     os.makedirs(c["data"], exist_ok=True)
     os.chown(c["data"], c["uid"], c["gid"])
-    for rel in (c["combined"], c["fullchain"], c["privkey"], c["state"]):
-        p = os.path.join(c["data"], rel) if rel else ""
-        if p and os.path.exists(p):
+    for rel in list(c["out"].values()) + [c["state"]]:
+        p = os.path.join(c["data"], rel)
+        if os.path.exists(p):
             os.chown(p, c["uid"], c["gid"])
     os.makedirs(c["config"], mode=0o700, exist_ok=True)   # set-key's API keys: only this user can read them
     os.chmod(c["config"], 0o700)                         # also a folder mounted from the host
     for p in [c["config"]] + [os.path.join(c["config"], f) for _, f, _ in KEYS.values()]:
         if os.path.exists(p):
             os.chown(p, c["uid"], c["gid"])
-    os.setgroups([])
+    groups = []
+    if (c["exec"] or c["restart"]) and os.path.exists(c["docker"]):
+        groups = [os.stat(c["docker"]).st_gid]   # ON_CHANGE_*: the socket's group (root:docker, mode 660)
+    os.setgroups(groups)
     os.setgid(c["gid"])
     os.setuid(c["uid"])
 
@@ -435,15 +740,20 @@ def next_run(c, after):
     return c["cron"].next_after(after) + random.randint(0, c["delay"]) if c["cron"] else None
 
 
-def cmd_run(c):
+def catch_signals():
+    """run's handlers, set first thing: PID 1 ignores a signal it has no handler for, so a pull asked before this
+    would be lost (pull_now also waits for the handler)."""
     signal.signal(signal.SIGTERM, signalled("stop"))
     signal.signal(signal.SIGINT, signalled("stop"))
     signal.signal(signal.SIGUSR1, signalled("now"))
+
+
+def cmd_run(c):
     st, now = load_state(c), time.time()
     log(f"{NAME} {VERSION}: {c['cert']} from https://{c['host']}:{c['port']}{c['path']}"
         + (f" via {c['ip']}" if c["ip"] else "") + f", schedule {c['schedule'] if c['cron'] else 'disabled'}"
         + (f" (+ up to {c['delay']} s)" if c["cron"] and c["delay"] else "") + f", writing to {c['data']}: "
-        + ", ".join(f for f in (c["combined"], c["fullchain"], c["privkey"]) if f) + f" as uid {os.getuid()}")
+        + ", ".join(c["out"].values()) + f" as uid {os.getuid()}")
     last = st.get("last_attempt")
     missed = not last or st.get("result") == "failed" or (c["cron"] and c["cron"].next_after(last) <= now)
     if c["on_start"] == "always" or (c["on_start"] == "missed" and missed):
@@ -490,6 +800,10 @@ def pull_now(c):
     if not loop_running():
         return pull(c, "by hand")
     before = load_state(c).get("last_attempt") or 0
+    for _ in range(60):   # a scheduler just started may not catch SIGUSR1 yet: PID 1 would ignore it
+        if handles_usr1():
+            break
+        time.sleep(0.5)
     os.kill(1, signal.SIGUSR1)
     for _ in range(240):
         time.sleep(0.5)
@@ -500,6 +814,16 @@ def pull_now(c):
             return st["result"] != "failed"
     print("no answer from the running certwarden-pull within 2 minutes: see docker logs")
     return False
+
+
+def handles_usr1():
+    """Has PID 1 a handler for SIGUSR1 (SigCgt in /proc/1/status)?"""
+    try:
+        with open("/proc/1/status") as f:
+            caught = next(int(line.split()[1], 16) for line in f if line.startswith("SigCgt:"))
+    except (OSError, StopIteration, ValueError):
+        return True
+    return bool(caught & (1 << (signal.SIGUSR1 - 1)))
 
 
 def mounted(path):
@@ -556,8 +880,20 @@ def cmd_status(c):
             print(f"  {noun} API key: set ({api_key(c, which)[1]})")
         except Fail as e:
             print(f"  {noun} API key: {e}")
-    print(f"  writes: {', '.join(f for f in (c['combined'], c['fullchain'], c['privkey']) if f)} in {c['data']}  "
-          f"(key mode {c['key_mode']:o}, uid {c['uid']})")
+    what = dict((kind, noun) for kind, _, _, noun in OUTPUTS)
+    print(f"  writes in {c['data']} (key mode {c['key_mode']:o}, uid {c['uid']}): "
+          + ", ".join(f"{rel} ({what[kind]})" for kind, rel in c["out"].items()))
+    if "combined" in c["out"]:
+        print(f"  combined PEM: {c['order']}")
+    if "pfx" in c["out"]:
+        print(f"  PKCS#12: name {c['pfx_name']}, password "
+              + (f"set ({c['pfx_pass_src']})" if c["pfx_pass"] else "none") + (", legacy (3DES)" if c["pfx_legacy"] else ""))
+    if "json" in c["out"]:
+        print(f"  JSON ({c['json_enc']}): " + ", ".join(f"{f} = {what[w]}" for w, f in c["json_fields"].items()))
+    if c["exec"] or c["restart"]:
+        print("  after a new certificate: " + "; ".join([f"run in {n}: {shlex.join(a)}" for n, a in c["exec"]]
+                                                       + [f"restart {n}" for n in c["restart"]])
+              + f" (Docker socket {c['docker']}" + ("" if os.path.exists(c["docker"]) else ": NOT MOUNTED") + ")")
     print(f"  schedule: {c['schedule'] if c['cron'] else 'disabled'}" + (f", + up to {c['delay']} s" if c["cron"] else "")
           + f"; retry after a failure: {c['retry']} s; at start: {c['on_start']}")
     if not st:
@@ -568,6 +904,9 @@ def cmd_status(c):
     print(f"  last success: {st.get('last_success_at') or 'never'}; last change: {st.get('last_change_at') or 'never'}")
     if st.get("fingerprint"):
         print(f"  certificate: {', '.join(st.get('names', []))}, expires {st.get('not_after')}, sha256 {st['fingerprint']}")
+    if st.get("on_change_at"):
+        print(f"  after the last change: {st['on_change_at']}: "
+              + (f"FAILED: {st['on_change_error']} (tried again at the next pull)" if st.get("on_change_error") else "ok"))
     if st.get("next_run_at"):
         print(f"  next pull: {st['next_run_at']}")
 
@@ -578,7 +917,7 @@ def cmd_health(c):
         sys.exit("no pull yet")
     if st.get("result") == "failed":
         sys.exit(f"last pull failed: {st.get('error')}")
-    chain = current_chain(c)
+    chain = written_chain(c)
     if not chain or openssl("x509", "-noout", "-checkend", "0", data=chain)[0]:
         sys.exit("the written certificate is missing or expired")
     print(f"ok: {st.get('result')} {st.get('last_attempt_at')}, expires {st.get('not_after')}")
@@ -592,6 +931,8 @@ def main(argv):
             cmd == "set-key" and (len(argv) < 3 or argv[2] not in KEYS or argv[3:] not in ([], ["remove"]))):
         print(__doc__.strip().split("\n\n")[1], file=sys.stderr)
         sys.exit(1)
+    if cmd == "run":
+        catch_signals()
     try:
         c = settings()
         if cmd == "next":

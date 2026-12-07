@@ -23,14 +23,21 @@ tests/smoke/             run.sh (Docker), mock-certwarden.py (same as the siblin
   else `CONFIG_DIR` (`set-key` writes it, mode 600 in a 700 folder, re-read on every pull). Never log or print them
   or put them in the state file; `status` says only where each comes from. `openssl()` strips them from its env.
   A missing key fails the pull with how to set it; it must never stop the container.
-- Never write anything that failed `check()`. Every output file is written by `write_file` (temp file in the same
-  folder, fsync, rename), key files with `KEY_MODE`, the key before the certificate, the combined file last.
+- Never write anything that failed `check()`. Every output is listed in `OUTPUTS` (in writing order: the key first,
+  the certificate's files next, those holding both last), made in full by `render()` before any file is written,
+  and written by `write_file` (temp file in the same folder, fsync, rename), key-holding files with `KEY_MODE`.
+  `written_chain()` reads each form back (for change detection and `health`); a new form needs both.
+- `JSON_FILE` is merged into, never clobbered: a file that isn't a JSON object fails the pull. `PFX_PASSWORD` is
+  a secret like the API keys: never logged or in the state file, and it reaches openssl only as `env:CWP_PASS`.
 - The container starts as root only to chown `DATA_DIR` (and our own files in it, never anything else there) to
   `RUN_UID`/`RUN_GID`, then drops. `status`, `health` and `next` never chown.
 - `run` (PID 1) is the only process that pulls inside the container: `pull` from `docker exec` sends it SIGUSR1 and
   waits for the state file (`trigger` "by hand" and `next_run_at` set) to print the result. That keeps every pull in
   the container's log and never two at once. A `pull` with no scheduler running (a one-off `docker run ... pull`)
   pulls itself; the flock in /tmp guards that case.
+- `ON_CHANGE_EXEC` / `ON_CHANGE_RESTART` (Docker Engine API on the socket, stdlib only) run only after files
+  were written, or at the next pull while the last run failed (`on_change_pending`). Their failure never fails
+  the pull. `drop_privileges` keeps only the socket's group, and only when they are set.
 - TLS: `VERIFY_X509_STRICT` is cleared on purpose, so a home-made CA without key usage works as it does with curl
   in the siblings. The chain and `CW_HOST` are still checked, also when connecting to `CW_IP`.
 - New setting: read and check it in `settings()`, show it in `status` if useful, add it to the README table.

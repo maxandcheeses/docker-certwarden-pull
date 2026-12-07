@@ -9,7 +9,7 @@ T=cwp-smoke NET=cwp-smoke-net PKI=cwp-smoke-pki OUT=cwp-smoke-out OUT2=cwp-smoke
 fails=0
 
 cleanup() {
-  docker rm -f $T-mock $T-pull $T-ks $T-cfg >/dev/null 2>&1 || true
+  docker rm -f $T-mock $T-pull $T-ks $T-cfg $T-target >/dev/null 2>&1 || true
   docker network rm $NET >/dev/null 2>&1 || true
   docker volume rm $PKI $OUT $OUT2 $CFG >/dev/null 2>&1 || true
 }
@@ -108,6 +108,8 @@ X pull >/dev/null 2>&1 || true
 serve good
 docker restart $T-pull >/dev/null
 until_ok "a restart after a failed pull pulls at once" sh -c "docker logs --since 30s $T-pull 2>&1 | grep -q '(last pull failed)'"
+docker restart $T-pull >/dev/null
+expect "a pull asked right after a restart is not lost (it waits for the scheduler)" "^unchanged: node" "$(X pull)"
 
 echo "== settings"
 C() { docker run --rm "${ENV[@]}" -v $PKI:/smoke:ro "$@" 2>&1 || true; }   # a one-off command
@@ -118,6 +120,70 @@ expect "status never shows the API keys" "^[^s]*$|API keys set" "$(X status | gr
 expect "COMBINED_FILE only: a one-off pull" "wrote node" "$(R -e CERT_FILE= -e KEY_FILE= -e COMBINED_FILE=web.pem -e STATE_FILE=other.json)"
 expect "COMBINED_FILE: key first, then the full chain, mode 600" "^-----BEGIN PRIVATE KEY-----.*CERTIFICATE.*CERTIFICATE.*600$" \
   "$(docker exec $T-pull sh -c 'cat /data/web.pem; stat -c %a /data/web.pem' | tr -d '\n')"
+
+echo "== output formats"
+D() { docker exec $T-pull sh -c "$1" 2>&1; }   # a shell command beside the written files
+expect "a folder it can't write in: an error, not a crash" "ERROR can't write in /data/ro as uid 10001.*the files are unchanged" \
+  "$(D 'mkdir -p /data/ro'; R -e CERT_FILE=ro/fullchain.pem -e KEY_FILE=ro/privkey.pem -e STATE_FILE=ro.json)"
+D 'mkdir -p /data/fmt && chown 10001:10001 /data/fmt && printf "{\"keep\": 1, \"tls\": {\"other\": \"x\"}}\n" > /data/fmt/app.json && printf "[1]\n" > /data/fmt/bad.json'
+FMT=(-e CERT_FILE=fmt/fullchain.pem -e KEY_FILE=fmt/privkey.pem -e LEAF_FILE=fmt/cert.pem -e CHAIN_FILE=fmt/chain.pem
+     -e COMBINED_FILE=fmt/haproxy.pem -e COMBINED_ORDER=cert-first -e PFX_FILE=fmt/web.pfx -e PFX_PASSWORD=smoke-pfx-pass
+     -e JSON_FILE=fmt/app.json -e JSON_CERT_FIELD=tls/cert -e JSON_KEY_FIELD=tls/key -e JSON_CHAIN_FIELD=tls/chain
+     -e STATE_FILE=fmt/state.json)
+expect "all formats at once: a one-off pull" "wrote node .*fmt/privkey.pem, fmt/cert.pem, fmt/chain.pem, fmt/fullchain.pem, fmt/haproxy.pem, fmt/web.pfx, fmt/app.json" "$(R "${FMT[@]}")"
+expect "LEAF_FILE: the certificate alone" "^1 $GOOD$" "$(D 'grep -c BEGIN /data/fmt/cert.pem; openssl x509 -noout -fingerprint -sha256 -in /data/fmt/cert.pem | cut -d= -f2' | tr '\n' ' ' | sed 's/ $//')"
+expect "CHAIN_FILE: the CA after it, not the certificate" "^Smoke Test CA$" "$(D 'openssl x509 -noout -subject -nameopt multiline -in /data/fmt/chain.pem | sed -n "s/ *commonName *= //p"')"
+expect "COMBINED_ORDER=cert-first: the chain, then the key" "^-----BEGIN CERTIFICATE-----.*CERTIFICATE-----.*-----BEGIN PRIVATE KEY-----.*KEY-----$" "$(D 'cat /data/fmt/haproxy.pem' | tr -d '\n')"
+expect "PFX_FILE: opens with PFX_PASSWORD, holds the certificate, mode 600" "^$GOOD 600$" \
+  "$(D 'openssl pkcs12 -in /data/fmt/web.pfx -passin pass:smoke-pfx-pass -nokeys -clcerts | openssl x509 -noout -fingerprint -sha256 | cut -d= -f2; stat -c %a /data/fmt/web.pfx' | tr '\n' ' ' | sed 's/ $//')"
+is "...and its key matches" [ "$(D 'openssl pkcs12 -in /data/fmt/web.pfx -passin pass:smoke-pfx-pass -nocerts -nodes | openssl pkey -pubout')" = "$(D 'openssl pkey -pubout -in /data/fmt/privkey.pem')" ]
+JQ="import json,sys; d=json.load(open('/data/fmt/app.json')); t=d['tls']"
+expect "JSON_FILE: merged into the file, the rest kept, PEM text with line breaks" "^1 x True True True$" \
+  "$(D "python3 -c \"$JQ; print(d['keep'], t['other'], t['cert']==open('/data/fmt/fullchain.pem').read(), t['key'].startswith('-----BEGIN PRIVATE KEY-----\n'), t['chain']==open('/data/fmt/chain.pem').read())\"")"
+expect "the PFX password is not in the state file" "^0$" "$(D 'cat /data/fmt/state.json' | grep -c -e smoke-pfx-pass -e smoke-cert-key || true)"
+expect "a second pull reads every format back: unchanged" "unchanged: node" "$(R "${FMT[@]}")"
+expect "PKCS#12 and JSON alone (no PEM files) also read back" "unchanged: node" "$(R -e CERT_FILE= -e KEY_FILE= -e PFX_FILE=fmt/web.pfx \
+  -e PFX_PASSWORD=smoke-pfx-pass -e JSON_FILE=fmt/app.json -e JSON_CERT_FIELD=tls/cert -e JSON_KEY_FIELD=tls/key -e JSON_CHAIN_FIELD=tls/chain \
+  -e STATE_FILE=fmt/state2.json; R -e CERT_FILE= -e KEY_FILE= -e PFX_FILE=fmt/web.pfx -e PFX_PASSWORD=smoke-pfx-pass -e JSON_FILE=fmt/app.json \
+  -e JSON_CERT_FIELD=tls/cert -e JSON_KEY_FIELD=tls/key -e JSON_CHAIN_FIELD=tls/chain -e STATE_FILE=fmt/state2.json)"
+expect "a changed output setting rewrites the files" "wrote node" "$(R "${FMT[@]}" -e COMBINED_ORDER=key-first)"
+expect "a new PFX_PASSWORD: the old file doesn't open, so it is rewritten" "wrote node" "$(R "${FMT[@]}" -e COMBINED_ORDER=key-first -e PFX_PASSWORD=other-pass)"
+expect "PFX_LEGACY=yes, no password: 3DES, which old Windows and Java read" "pbeWithSHA1And3-KeyTripleDES-CBC" \
+  "$(R -e CERT_FILE= -e KEY_FILE= -e PFX_FILE=fmt/legacy.pfx -e PFX_LEGACY=yes -e STATE_FILE=fmt/state3.json >/dev/null; D 'openssl pkcs12 -in /data/fmt/legacy.pfx -passin pass: -info -noout 2>&1')"
+expect "JSON_ENCODING=base64: base64 of the PEM text, flat fields" "^True True$" \
+  "$(R -e CERT_FILE= -e KEY_FILE= -e JSON_FILE=fmt/k8s.json -e JSON_ENCODING=base64 -e JSON_CERT_FIELD=tls.crt -e JSON_KEY_FIELD=tls.key \
+     -e STATE_FILE=fmt/state4.json >/dev/null; D "python3 -c \"import json,base64; d=json.load(open('/data/fmt/k8s.json')); \
+print(base64.b64decode(d['tls.crt']).decode()==open('/data/fmt/fullchain.pem').read(), base64.b64decode(d['tls.key']).startswith(b'-----BEGIN PRIVATE KEY'))\"")"
+expect "a JSON file that isn't an object is left alone, and nothing is written" "not an object.*the files are unchanged" \
+  "$(R -e CERT_FILE=fmt/new.pem -e KEY_FILE= -e JSON_FILE=fmt/bad.json -e STATE_FILE=fmt/state5.json)"
+is "...not even the other files" D '! test -e /data/fmt/new.pem && grep -qx "\[1\]" /data/fmt/bad.json'
+expect "two settings naming one file are refused" "fullchain.pem is named by two settings" "$(R -e LEAF_FILE=fullchain.pem)"
+expect "status shows the formats, never the PFX password" "PKCS#12: name node, password set \(PFX_PASSWORD\).*JSON \(pem\): tls/cert = full chain" \
+  "$(C "${FMT[@]}" $IMG status | tr '\n' ' ')"
+
+echo "== after a new certificate: other containers (Docker socket)"
+SOCK=${DOCKER_SOCK:-/var/run/docker.sock}
+docker run -d --name $T-target --entrypoint sleep $IMG 3600 >/dev/null
+started() { docker inspect -f '{{.State.StartedAt}}' $T-target; }
+H() { R -v "$SOCK:/var/run/docker.sock" -e STATE_FILE="$1/state.json" -e CERT_FILE="$1/fullchain.pem" -e KEY_FILE="$1/privkey.pem" "${@:2}"; }
+out=$(H hook1 -e "ON_CHANGE_EXEC=$T-target: touch /tmp/hooked; $T-target: echo cache cleared")
+expect "ON_CHANGE_EXEC: runs in the container after writing (as uid 10001, through the socket's group)" "wrote node.*ran in $T-target: touch /tmp/hooked.*ran in $T-target: echo cache cleared: cache cleared" "$(tr '\n' ' ' <<<"$out")"
+is "...the command really ran there" docker exec $T-target test -f /tmp/hooked
+out=$(H hook1 -e "ON_CHANGE_EXEC=$T-target: touch /tmp/hooked2")
+is "...not again when the certificate is unchanged" sh -c "grep -q 'unchanged: node' <<<'$out' && ! grep -q 'ran in' <<<'$out'"
+is "...(nothing ran)" docker exec $T-target sh -c '! test -e /tmp/hooked2'
+expect "a missing container: the files are still written, the error is logged" "wrote node.*ERROR after the new certificate: $T-nope: no such container \(trying again at the next pull\)" \
+  "$(H hook2 -e "ON_CHANGE_EXEC=$T-nope: true" | tr '\n' ' ')"
+expect "...status shows it" "after the last change: .*FAILED: $T-nope: no such container" "$(D 'cat /data/hook2/state.json'; C -v $OUT:/data -e STATE_FILE=hook2/state.json -e "ON_CHANGE_EXEC=$T-nope: true" $IMG status | tr '\n' ' ')"
+expect "...and it is tried again at the next pull, although unchanged" "unchanged: node.*ran in $T-target: true" "$(H hook2 -e "ON_CHANGE_EXEC=$T-target: true" | tr '\n' ' ')"
+expect "a command that fails: its exit code" "ERROR after the new certificate: $T-target: sh -c 'echo nope; exit 3' exited 3: nope" \
+  "$(H hook3 -e "ON_CHANGE_EXEC=$T-target: sh -c 'echo nope; exit 3'")"
+before=$(started)
+expect "ON_CHANGE_RESTART: restarts the container" "wrote node.*restarted $T-target" "$(H hook4 -e ON_CHANGE_RESTART=$T-target | tr '\n' ' ')"
+is "...it really restarted" [ "$(started)" != "$before" ]
+expect "no socket mounted: says how to mount it" "can't use the Docker socket /var/run/docker.sock: .*mount it" \
+  "$(R -e STATE_FILE=hook5/state.json -e CERT_FILE=hook5/fullchain.pem -e KEY_FILE=hook5/privkey.pem -e ON_CHANGE_RESTART=$T-target)"
+expect "a bad ON_CHANGE_EXEC is refused" "ON_CHANGE_EXEC: container: command" "$(C -e 'ON_CHANGE_EXEC=just a command' $IMG status)"
 
 echo "== API keys set with set-key (no keys in the environment)"
 docker volume create $CFG >/dev/null; docker volume create $OUT2 >/dev/null
