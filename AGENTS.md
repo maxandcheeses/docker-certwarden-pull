@@ -52,3 +52,8 @@ tests/smoke/run.sh     # must end "smoke test passed"
 
 The smoke test waits with `until_ok`, never fixed sleeps. With the key server's source beside this repo it also
 checks the key server serves each pulled pair at once (`WEB_CERT`); keep that part working.
+
+## Versions
+
+Dated versions, as in the siblings: `YYYY.MM.DD`, then `.1`, `.2` for more releases the same day. `VERSION` in
+`certwarden-pull` holds it; pushing the tag `v<version>` runs `release.yml`. Never move a tag.
