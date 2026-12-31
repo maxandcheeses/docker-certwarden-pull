@@ -11,6 +11,9 @@ step where they overlap.
 ```
 certwarden-pull          the tool (Python stdlib + the openssl CLI); the image's entrypoint
 Dockerfile               python:3.13-alpine + openssl + tzdata
+icon.svg, icon.png       the icon shared with the siblings
+icon-unraid.png          black and white, from unraid-certwarden-pull's icon.svg: Unraid's Docker tab loads it from main
+                         through the image's net.unraid.docker.icon label, so don't move or rename it
 compose.example.yaml     beside the key server, sharing ./web-cert
 tests/smoke/             run.sh (Docker), mock-certwarden.py (same as the siblings'), gen-certs.sh (test PKI)
 ```

@@ -124,7 +124,7 @@ expect "COMBINED_FILE: key first, then the full chain, mode 600" "^-----BEGIN PR
 echo "== output formats"
 D() { docker exec $T-pull sh -c "$1" 2>&1; }   # a shell command beside the written files
 expect "a folder it can't write in: an error, not a crash" "ERROR can't write in /data/ro as uid 10001.*the files are unchanged" \
-  "$(D 'mkdir -p /data/ro'; R -e CERT_FILE=ro/fullchain.pem -e KEY_FILE=ro/privkey.pem -e STATE_FILE=ro.json)"
+  "$(D 'mkdir -m 755 /data/ro'; R -e CERT_FILE=ro/fullchain.pem -e KEY_FILE=ro/privkey.pem -e STATE_FILE=ro.json)"
 D 'mkdir -p /data/fmt && chown 10001:10001 /data/fmt && printf "{\"keep\": 1, \"tls\": {\"other\": \"x\"}}\n" > /data/fmt/app.json && printf "[1]\n" > /data/fmt/bad.json'
 FMT=(-e CERT_FILE=fmt/fullchain.pem -e KEY_FILE=fmt/privkey.pem -e LEAF_FILE=fmt/cert.pem -e CHAIN_FILE=fmt/chain.pem
      -e COMBINED_FILE=fmt/haproxy.pem -e COMBINED_ORDER=cert-first -e PFX_FILE=fmt/web.pfx -e PFX_PASSWORD=smoke-pfx-pass

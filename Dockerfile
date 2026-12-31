@@ -4,7 +4,8 @@ ARG VERSION=dev
 LABEL org.opencontainers.image.title="certwarden-pull" \
       org.opencontainers.image.description="Pulls a certificate and its key from Cert Warden on a schedule, for another container (such as the Remote Keyfile key server)" \
       org.opencontainers.image.source="https://github.com/maxandcheeses/docker-certwarden-pull" \
-      org.opencontainers.image.version="$VERSION"
+      org.opencontainers.image.version="$VERSION" \
+      net.unraid.docker.icon="https://raw.githubusercontent.com/maxandcheeses/docker-certwarden-pull/main/icon-unraid.png"
 RUN apk add --no-cache openssl tzdata \
  && install -d -m 755 /data \
  && install -d -m 700 /config
