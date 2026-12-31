@@ -21,6 +21,8 @@ services:
     image: ghcr.io/maxandcheeses/certwarden-pull:latest
     container_name: certwarden-pull
     restart: unless-stopped
+    labels:                                   # optional: the icon in Unraid's Docker tab
+      net.unraid.docker.icon: https://raw.githubusercontent.com/maxandcheeses/docker-certwarden-pull/main/icon.png
     environment:
       CW_HOST: certwarden.lan                 # the name on Cert Warden's own certificate
       # CW_IP: 192.168.1.20                   # connect here instead of looking CW_HOST up (still checked as CW_HOST)

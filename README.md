@@ -1,5 +1,7 @@
 # certwarden-pull (Docker)
 
+<img src="icon.svg" alt="certwarden-pull icon" width="96">
+
 Pulls a certificate and its private key from [Cert Warden](https://www.certwarden.com/) on a schedule, checks them,
 and writes them to a mounted folder for another container. Made for the
 [Remote Keyfile](https://github.com/maxandcheeses/unraid-remote-keyfile) key server's web UI: it writes

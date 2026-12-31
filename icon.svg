@@ -1,0 +1,24 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+  <title>certwarden-pull</title>
+  <rect x="16" y="16" width="480" height="480" rx="96" fill="#1f6feb"/>
+  <!-- certificate, going into the container -->
+  <rect x="120" y="64" width="272" height="260" rx="24" fill="#ffffff"/>
+  <rect x="152" y="104" width="120" height="22" rx="11" fill="#1f6feb"/>
+  <rect x="152" y="148" width="92" height="22" rx="11" fill="#8aa8d8"/>
+  <rect x="152" y="192" width="68" height="22" rx="11" fill="#8aa8d8"/>
+  <!-- seal -->
+  <path d="M294 180 L278 258 L318 238 L358 258 L342 180 Z" fill="#d9702a"/>
+  <circle cx="318" cy="158" r="52" fill="#f0883e"/>
+  <path d="M294 159 L311 176 L343 140" fill="none" stroke="#ffffff" stroke-width="14" stroke-linecap="round" stroke-linejoin="round"/>
+  <!-- container -->
+  <rect x="72" y="264" width="368" height="176" rx="18" fill="#0d2f66"/>
+  <rect x="72" y="264" width="368" height="30" rx="15" fill="#174a99"/>
+  <g fill="#174a99">
+    <rect x="100" y="314" width="20" height="104" rx="6"/>
+    <rect x="140" y="314" width="20" height="104" rx="6"/>
+    <rect x="352" y="314" width="20" height="104" rx="6"/>
+    <rect x="392" y="314" width="20" height="104" rx="6"/>
+  </g>
+  <!-- pull -->
+  <path d="M256 316 V408 M212 366 L256 410 L300 366" fill="none" stroke="#ffffff" stroke-width="24" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>
